@@ -7,9 +7,11 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import org.apache.commons.lang3.StringUtils;
@@ -34,6 +36,7 @@ import org.openelisglobal.common.services.registration.ResultUpdateRegister;
 import org.openelisglobal.common.services.registration.interfaces.IResultUpdate;
 import org.openelisglobal.common.util.ConfigurationProperties;
 import org.openelisglobal.common.util.ConfigurationProperties.Property;
+import org.openelisglobal.common.util.DateUtil;
 import org.openelisglobal.common.util.IdValuePair;
 import org.openelisglobal.common.util.StringUtil;
 import org.openelisglobal.common.util.validator.CustomDateValidator;
@@ -46,7 +49,11 @@ import org.openelisglobal.eqa.service.EQACycleSubmissionService;
 import org.openelisglobal.eqa.service.SampleEQAService;
 import org.openelisglobal.internationalization.MessageUtil;
 import org.openelisglobal.microbiology.service.MicroCaseLockedException;
+import org.openelisglobal.note.service.NoteService;
+import org.openelisglobal.note.valueholder.Note;
 import org.openelisglobal.referral.action.beanitems.ReferralItem;
+import org.openelisglobal.referral.service.ReferralService;
+import org.openelisglobal.referral.valueholder.Referral;
 import org.openelisglobal.result.action.util.ResultEntryAlert;
 import org.openelisglobal.result.action.util.ResultUtil;
 import org.openelisglobal.result.action.util.ResultsLoadUtility;
@@ -160,9 +167,13 @@ public class ResultEntryRestController extends LogbookResultsBaseController {
     @Autowired
     private ResultEntryAcknowledgementService acknowledgementService;
     @Autowired
+    private org.openelisglobal.esig.service.ElectronicSignatureService electronicSignatureService;
+    @Autowired
     private TestResultComponentService testResultComponentService;
     @Autowired
     private TestResultInterpretationService interpretationService;
+    @Autowired
+    private NoteService noteService;
     @Autowired
     private TestReagentLinkService testReagentLinkService;
     @Autowired
@@ -173,6 +184,8 @@ public class ResultEntryRestController extends LogbookResultsBaseController {
     private SampleEQAService sampleEQAService;
     @Autowired
     private EQACycleSubmissionService cycleSubmissionService;
+    @Autowired
+    private ReferralService referralService;
 
     /**
      * Lab Units the user may enter results for, each carrying its domain so the
@@ -420,6 +433,19 @@ public class ResultEntryRestController extends LogbookResultsBaseController {
                     .body(acknowledgementService.refusalBody(owed));
         }
 
+        IResultUpdate signedEntry;
+        try {
+            signedEntry = StringUtils.isNotBlank(form.getSigningGrant())
+                    ? electronicSignatureService.grantedResultRecorder(form.getSigningGrant(), getSysUserId(request),
+                            analysisId)
+                    : electronicSignatureService.enteredResultRecorder(form.getSignatureId(), getSysUserId(request),
+                            analysisId);
+        } catch (IllegalArgumentException e) {
+            LogEvent.logWarn(getClass().getSimpleName(), "saveSingleAnalysisResult", e.getMessage());
+            body.put("error", MessageUtil.getMessage("esig.grant.unusable"));
+            return ResponseEntity.status(HttpStatus.UNPROCESSABLE_ENTITY).body(body);
+        }
+
         ResultUtil.createResultsFromItems(dataSet, supportReferrals, alwaysValidate, useTechnicianName, statusRuleSet,
                 request);
         ResultUtil.createAnalysisOnlyUpdates(dataSet, request);
@@ -443,6 +469,7 @@ public class ResultEntryRestController extends LogbookResultsBaseController {
                         : ResultEntryAcknowledgement.SOURCE_RESULTS_ENTRY,
                 getSysUserId(request)));
         runValue.ifPresent(staged -> updaters.add(leavesStaging(staged, getSysUserId(request))));
+        updaters.add(signedEntry);
         try {
             List<Analysis> reflexAnalyses = logbookPersistService.persistDataSet(dataSet, updaters,
                     getSysUserId(request));
@@ -468,18 +495,19 @@ public class ResultEntryRestController extends LogbookResultsBaseController {
             }
             if (testAlertEvaluationService != null) {
                 String currentUser = getSysUserId(request);
+                Set<String> raised = new HashSet<>();
                 // corrections matter as much as first entries — a modified value
                 // can cross a critical bound (OGC-1022 R3)
                 Stream.concat(dataSet.getNewResults().stream(), dataSet.getModifiedResults().stream()).forEach(rs -> {
                     try {
-                        testAlertEvaluationService.evaluateAndDispatch(rs.result, currentUser);
+                        testAlertEvaluationService.evaluateAndDispatch(rs.result, currentUser, raised);
                     } catch (RuntimeException ex) {
                         LogEvent.logError(ex);
                     }
                 });
                 dataSet.getCalculatedResults().forEach(calculated -> {
                     try {
-                        testAlertEvaluationService.evaluateAndDispatch(calculated, currentUser);
+                        testAlertEvaluationService.evaluateAndDispatch(calculated, currentUser, raised);
                     } catch (RuntimeException ex) {
                         LogEvent.logError(ex);
                     }
@@ -522,6 +550,8 @@ public class ResultEntryRestController extends LogbookResultsBaseController {
             if (!componentStatusIds.isEmpty()) {
                 body.put("componentStatusIds", componentStatusIds);
             }
+            body.put("analysisNotes", buildAnalysisNotes(persisted));
+            body.put("referredOut", supportReferrals && isReferredOut(persisted));
         }
         // The persisted result's id — the client's row must adopt it, or a row
         // saved from the blank placeholder state keeps a null resultId and every
@@ -541,6 +571,17 @@ public class ResultEntryRestController extends LogbookResultsBaseController {
                                     : resultService.formatResultForDisplay(r, false));
                 });
         return ResponseEntity.ok(body);
+    }
+
+    /**
+     * Whether the test is at a reference laboratory once the save is done, by the
+     * rule the worklist loads it with: it has a referral that is not cancelled. The
+     * row that referred it then shows the referral without a reload, and stops
+     * offering to refer the test a second time (OGC-1750).
+     */
+    private boolean isReferredOut(Analysis analysis) {
+        Referral referral = referralService.getReferralByAnalysisId(analysis.getId());
+        return referral != null && !referral.isCanceled();
     }
 
     private String componentSelections(Result saved) {
@@ -886,6 +927,37 @@ public class ResultEntryRestController extends LogbookResultsBaseController {
             LogEvent.logError(e);
         }
         return MessageUtil.getMessage("label.results.anotherUser");
+    }
+
+    private List<TestResultItem.AnalysisNote> buildAnalysisNotes(Analysis analysis) {
+        List<TestResultItem.AnalysisNote> items = new ArrayList<>();
+        if (noteService == null || analysis == null) {
+            return items;
+        }
+        for (Note note : noteService.getNotes(analysis)) {
+            TestResultItem.AnalysisNote item = new TestResultItem.AnalysisNote();
+            item.setText(note.getText());
+            item.setNoteType(note.getNoteType());
+            item.setSubject(note.getSubject());
+            item.setAuthor(getNoteAuthorDisplayName(note));
+            item.setDate(
+                    note.getLastupdated() != null ? DateUtil.convertTimestampToStringDateAndTime(note.getLastupdated())
+                            : "");
+            item.setTestResultComponentId(note.getTestResultComponentId());
+            items.add(item);
+        }
+        return items;
+    }
+
+    private String getNoteAuthorDisplayName(Note note) {
+        if (note.getSystemUser() == null || GenericValidator.isBlankOrNull(note.getSystemUser().getId())) {
+            return "";
+        }
+        if (systemUserService == null) {
+            return "";
+        }
+        SystemUser author = systemUserService.get(note.getSystemUser().getId());
+        return author != null ? author.getDisplayName() : "";
     }
 
     @Override

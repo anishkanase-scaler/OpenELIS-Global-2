@@ -8,10 +8,12 @@ import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.stream.Collectors;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.commons.validator.GenericValidator;
@@ -64,6 +66,7 @@ import org.openelisglobal.result.valueholder.ResultEntryAcknowledgement;
 import org.openelisglobal.resultrun.form.WaitingRun;
 import org.openelisglobal.resultrun.service.ResultRunService;
 import org.openelisglobal.resultrun.service.RunQcService;
+import org.openelisglobal.resultvalidation.service.ResultSelfValidationPolicy;
 import org.openelisglobal.sample.service.SampleService;
 import org.openelisglobal.sample.valueholder.OrderPriority;
 import org.openelisglobal.sample.valueholder.Sample;
@@ -101,8 +104,6 @@ import org.springframework.web.server.ResponseStatusException;
 @RequestMapping(value = "/rest/")
 public class LogbookResultsRestController extends LogbookResultsBaseController {
 
-    private String RESULT_EDIT_ROLE_ID;
-
     private final String[] ALLOWED_FIELDS = new String[] { "accessionNumber", "collectionDate", "recievedDate",
             "selectedTest", "selectedAnalysisStatus", "selectedSampleStatus", "testSectionId", "methodId", "type",
             "currentPageID", "testResult*.accessionNumber", "testResult*.isModified", "testResult*.analysisId",
@@ -136,6 +137,8 @@ public class LogbookResultsRestController extends LogbookResultsBaseController {
     private TestSectionService testSectionService;
     @Autowired
     private LogbookResultsPersistService logbookPersistService;
+    @Autowired
+    private ResultSelfValidationPolicy selfValidationPolicy;
     @Autowired
     private EQACycleSubmissionService cycleSubmissionService;
     @Autowired
@@ -385,6 +388,7 @@ public class LogbookResultsRestController extends LogbookResultsBaseController {
             }
 
             resultRunService.markWaiting(filteredTests);
+            selfValidationPolicy.markResultedInCase(filteredTests);
             paging.setDatabaseResults(request, form, filteredTests);
             LogEvent.logInfo(this.getClass().getSimpleName(), "getLogbookResults",
                     "After setDatabaseResults: form.getTestResult() size="
@@ -418,10 +422,12 @@ public class LogbookResultsRestController extends LogbookResultsBaseController {
 
         for (TestResultItem resultItem : filteredTests) {
             AddPatientIdToResult(patient, resultItem);
-            if (patientName != "")
+            if (!GenericValidator.isBlankOrNull(patientName)) {
                 resultItem.setPatientName(patientName);
-            if (patientInfo != "")
+            }
+            if (!GenericValidator.isBlankOrNull(patientInfo)) {
                 resultItem.setPatientInfo(patientInfo);
+            }
         }
 
         return (form);
@@ -609,16 +615,17 @@ public class LogbookResultsRestController extends LogbookResultsBaseController {
                 // original value did not.
                 List<ResultSet> alertable = new ArrayList<>(actionDataSet.getNewResults());
                 alertable.addAll(actionDataSet.getModifiedResults());
+                Set<String> raised = new HashSet<>();
                 alertable.forEach(rs -> {
                     try {
-                        testAlertEvaluationService.evaluateAndDispatch(rs.result, currentUser);
+                        testAlertEvaluationService.evaluateAndDispatch(rs.result, currentUser, raised);
                     } catch (RuntimeException ex) {
                         LogEvent.logError(ex);
                     }
                 });
                 actionDataSet.getCalculatedResults().forEach(calculated -> {
                     try {
-                        testAlertEvaluationService.evaluateAndDispatch(calculated, currentUser);
+                        testAlertEvaluationService.evaluateAndDispatch(calculated, currentUser, raised);
                     } catch (RuntimeException ex) {
                         LogEvent.logError(ex);
                     }
